@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SkyCap Studio</title>
+<style>
+:root{color-scheme:dark;--bg:#10132b;--card:#1b1f42;--ink:#f2f4ff;--soft:#a9afda;--line:#343a6e;--sky:#7cc8ff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif;padding:16px 16px 48px}
+main{max-width:520px;margin:auto}
+h1{margin:0;font-size:2rem;letter-spacing:-.02em;font-weight:900;color:var(--sky)}
+p{color:var(--soft);margin:2px 0 12px}
+input,select,button,.file{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px;width:100%}
+button,.file{font-weight:700;margin-top:8px;cursor:pointer;display:block;text-align:center}
+.main,.on{background:var(--sky);border-color:var(--sky);color:#08122a}
+input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
+label:focus-within,:focus-visible{outline:3px solid #ffd400}
+button:disabled{opacity:.4}
+.row{display:flex;gap:8px;margin-top:8px}.row>*{margin-top:0}
+canvas{width:100%;max-height:55vh;object-fit:contain;background:#000;border-radius:12px;margin-top:12px}
+#status{font-weight:600;margin:10px 0}
+.cap{display:grid;grid-template-columns:48px 1fr;gap:8px;align-items:center;margin-top:8px;color:var(--soft)}
+.drop{padding:32px 12px;font-size:1.15rem;border-radius:16px}
+button,.file,select,input{min-height:46px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>SkyCap Studio</h1>
+<p>Auto captions for your videos. Free, no watermark, and your video never leaves your device.</p>
+<div class="row">
+<select id="lang" aria-label="Video language"><option value="hinglish">Hinglish</option><option value="hindi">Hindi</option><option value="english">English</option></select>
+<select id="model" aria-label="Quality"><option value="base">Standard quality</option><option value="small">High quality (slower)</option><option value="tiny">Lite (older phones)</option></select>
+</div>
+<label class="file main drop">Upload video<input type="file" id="file" accept="video/*"></label>
+<label class="file">Open project<input type="file" id="proj" accept=".json,application/json"></label>
+<div id="status" role="status"></div>
+<video id="video" playsinline hidden></video>
+<section id="out" hidden>
+<canvas id="cv"></canvas>
+<button id="play">Play</button>
+<div class="row" id="tabs"><button data-t="text" class="on">Text</button><button data-t="style">Style</button><button data-t="export">Export</button></div>
+<div id="text">
+<p>Tap a caption on the preview to edit it.</p>
+<div class="row"><input id="find" placeholder="Find word"><input id="repl" placeholder="Replace with"></div>
+<button id="all">Replace all</button>
+<div id="list"></div>
+</div>
+<div id="style" hidden>
+<div class="row" id="styles"><button data-s="normal" class="on">Normal</button><button data-s="gaming">Gaming</button><button data-s="podcast">Podcast</button></div>
+<p>Text size</p><input type="range" id="size" min="4" max="11" value="7" aria-label="Size">
+<p>Vertical position</p><input type="range" id="pos" min="10" max="92" value="76" aria-label="Position">
+</div>
+<div id="export" hidden>
+<button id="rec" class="main">Export video with captions</button>
+<button id="srt">Download SRT</button>
+<button id="save">Save project</button>
+</div>
+</section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const video=$('video'),cv=$('cv'),ctx=cv.getContext('2d');
+let caps=[],file,worker,audioCtx,dest,style='normal',fromProject=false,recording=false,box=null;
+const say=t=>$('status').textContent=t;
+
+const code=`
+import {pipeline} from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.5';
+let asr,cur;
+onmessage=async({data})=>{try{
+ if(cur!==data.model){
+  asr=await pipeline('automatic-speech-recognition','onnx-community/whisper-'+data.model+'_timestamped',{dtype:'q8',device:'wasm',progress_callback:p=>{if(p.status==='progress'&&p.file.endsWith('.onnx'))postMessage({status:'Downloading AI model: '+Math.round(p.progress)+'%'})}});
+  cur=data.model;
+ }
+ postMessage({status:'Generating captions... long videos take a while.'});
+ const r=await asr(data.audio,{language:data.language,task:'transcribe',return_timestamps:'word',chunk_length_s:30,stride_length_s:5});
+ postMessage({words:r.chunks});
+}catch(e){postMessage({error:e.message})}};`;
+
+const C={क:'k',ख:'kh',ग:'g',घ:'gh',ङ:'n',च:'ch',छ:'chh',ज:'j',झ:'jh',ञ:'n',ट:'t',ठ:'th',ड:'d',ढ:'dh',ण:'n',त:'t',थ:'th',द:'d',ध:'dh',न:'n',प:'p',फ:'ph',ब:'b',भ:'bh',म:'m',य:'y',र:'r',ल:'l',व:'v',श:'sh',ष:'sh',स:'s',ह:'h'};
+const V={अ:'a',आ:'aa',इ:'i',ई:'i',उ:'u',ऊ:'u',ए:'e',ऐ:'ai',ओ:'o',औ:'au',ऑ:'o',ऋ:'ri'};
+const M={'ा':'a','ि':'i','ी':'i','ु':'u','ू':'u','े':'e','ै':'ai','ो':'o','ौ':'au','ॉ':'o','ृ':'ri','्':''};
+function roman(word){
+ const s=word.normalize('NFD'),t=[];
+ for(let i=0;i<s.length;i++){
+  const c=s[i];
+  if(C[c]){let k=C[c];if(s[i+1]==='़'){k={ज:'z',फ:'f',ड:'r',ढ:'rh'}[c]||k;i++}t.push({c:k,v:'a',inh:true,n:''})}
+  else if(c in M&&t.length){const x=t[t.length-1];x.v=M[c];x.inh=false}
+  else if((c==='ं'||c==='ँ')&&t.length)t[t.length-1].n='n';
+  else t.push({c:'',v:V[c]??(c==='।'?'.':c),n:''});
+ }
+ const last=t[t.length-1];
+ if(t.length>1&&last.inh&&!last.n)last.v='';
+ for(let i=t.length-2;i>0;i--){const x=t[i];if(x.inh&&!x.n&&t[i-1].v&&t[i+1].c&&t[i+1].v&&!t[i+1].inh)x.v=''}
+ return t.map(x=>x.c+x.v+x.n).join('');
+}
+
+function lock(b){$('file').disabled=$('proj').disabled=b}
+function fail(m){say('Something went wrong: '+m+'. Check your internet, or try a shorter MP4 with Lite quality.');lock(false);if(worker){worker.terminate();worker=null}}
+
+$('file').onchange=async e=>{
+ file=e.target.files[0];if(!file)return;
+ e.target.value='';
+ video.src=URL.createObjectURL(file);
+ if(fromProject){fromProject=false;show();say('Project and video linked.');return}
+ caps=[];$('out').hidden=true;lock(true);say('Reading audio...');
+ try{
+  const ac=new AudioContext({sampleRate:16000}),buf=await ac.decodeAudioData(await file.arrayBuffer()),audio=new Float32Array(buf.length);
+  for(let c=0;c<buf.numberOfChannels;c++){const d=buf.getChannelData(c);for(let i=0;i<d.length;i++)audio[i]+=d[i]/buf.numberOfChannels}
+  ac.close();
+  if(!worker){worker=new Worker(URL.createObjectURL(new Blob([code],{type:'text/javascript'})),{type:'module'});worker.onerror=()=>fail('the AI could not load')}
+  const lang=$('lang').value;
+  worker.onmessage=({data})=>{
+   if(data.status)say(data.status);
+   else if(data.error)fail(data.error);
+   else done(data.words,lang==='hinglish');
+  };
+  worker.postMessage({audio,model:$('model').value,language:lang==='english'?'english':'hindi'},[audio.buffer]);
+ }catch(err){fail(err.message||'could not read the audio')}
+};
+
+function done(words,toRoman){
+ lock(false);let g;
+ for(const w of words){
+  const [s,end]=w.timestamp,e=end??s+0.4;
+  let t=w.text.trim();if(!t)continue;if(toRoman)t=roman(t);
+  if(!g||g.w.length>=4||s-g.e>0.6){g={s,e,w:[]};caps.push(g)}
+  g.w.push({t,s,e});g.e=e;
+ }
+ if(!caps.length)return say('No speech detected.');
+ say('Done! '+caps.length+' captions created.');show();
+}
+
+const text=c=>c.w.map(w=>w.t).join(' ');
+function setText(c,v){
+ const p=v.split(/\s+/).filter(Boolean),d=(c.e-c.s)/(p.length||1);
+ c.w=p.length===c.w.length?c.w.map((w,i)=>({...w,t:p[i]})):p.map((t,i)=>({t,s:c.s+i*d,e:c.s+(i+1)*d}));
+}
+function show(){
+ $('list').replaceChildren(...caps.map(c=>{
+  const r=document.createElement('div'),t=document.createElement('span'),i=document.createElement('input');
+  r.className='cap';t.textContent=Math.floor(c.s/60)+':'+String(Math.floor(c.s%60)).padStart(2,'0');
+  i.value=text(c);i.oninput=()=>setText(c,i.value);i.onfocus=()=>{if(video.paused)video.currentTime=c.s+0.01};
+  c.input=i;r.append(t,i);return r;
+ }));
+ $('out').hidden=false;video.currentTime=0.05;
+}
+
+const S={
+ normal:{w:800,fill:'#fff',hi:'#fff',line:true},
+ gaming:{w:900,fill:'#fff',hi:'#39ff14',line:true,pop:1.18,up:true},
+ podcast:{w:600,fill:'#fff',hi:'#ffd400',bg:true}
+};
+function draw(){
+ requestAnimationFrame(draw);
+ if(!video.videoWidth)return;
+ const k=Math.min(1,1280/Math.max(video.videoWidth,video.videoHeight)),W=Math.round(video.videoWidth*k),H=Math.round(video.videoHeight*k);
+ if(cv.width!==W||cv.height!==H){cv.width=W;cv.height=H}
+ ctx.drawImage(video,0,0,W,H);
+ const now=video.currentTime,c=caps.find(c=>now>=c.s&&now<=c.e);box=null;
+ if(!c)return;
+ const st=S[style],fs=Math.min(W,H)*$('size').value/100;
+ ctx.font=st.w+' '+fs+'px system-ui,sans-serif';ctx.textBaseline='middle';ctx.textAlign='center';ctx.lineJoin='round';
+ const gap=fs*.32,lines=[[]];let len=0;
+ for(const w of c.w){
+  const t=st.up?w.t.toUpperCase():w.t,m=ctx.measureText(t).width;
+  if(len+m>W*.86&&lines.at(-1).length){lines.push([]);len=0}
+  lines.at(-1).push({t,m,on:now>=w.s&&now<w.e});len+=m+gap;
+ }
+ const lh=fs*1.35,top=H*$('pos').value/100-(lines.length-1)*lh/2;
+ box={c,y:top-lh/2,h:lines.length*lh};
+ lines.forEach((l,i)=>{
+  const total=l.reduce((a,w)=>a+w.m,0)+gap*(l.length-1),y=top+i*lh;let x=(W-total)/2;
+  if(st.bg){ctx.fillStyle='rgba(0,0,0,.7)';ctx.fillRect(x-gap,y-lh/2,total+gap*2,lh)}
+  for(const w of l){
+   ctx.save();ctx.translate(x+w.m/2,y);
+   if(w.on&&st.pop)ctx.scale(st.pop,st.pop);
+   if(st.line){ctx.lineWidth=fs/5;ctx.strokeStyle='#000';ctx.strokeText(w.t,0,0)}
+   ctx.fillStyle=w.on?st.hi:st.fill;ctx.fillText(w.t,0,0);ctx.restore();
+   x+=w.m+gap;
+  }
+ });
+}
+draw();
+
+function tab(t){
+ for(const b of $('tabs').children){b.classList.toggle('on',b.dataset.t===t);$(b.dataset.t).hidden=b.dataset.t!==t}
+}
+$('tabs').onclick=e=>{if(e.target.dataset.t)tab(e.target.dataset.t)};
+function pick(s){style=s;for(const b of $('styles').children)b.classList.toggle('on',b.dataset.s===s)}
+$('styles').onclick=e=>{if(e.target.dataset.s)pick(e.target.dataset.s)};
+cv.onclick=e=>{
+ if(!box||recording)return;
+ const r=cv.getBoundingClientRect(),k=Math.min(r.width/cv.width,r.height/cv.height),y=(e.clientY-r.top-(r.height-cv.height*k)/2)/k;
+ if(y>=box.y&&y<=box.y+box.h){video.pause();tab('text');box.c.input.focus()}
+};
+$('all').onclick=()=>{
+ const f=$('find').value.trim().toLowerCase(),to=$('repl').value.trim();if(!f||!to)return;
+ let n=0;
+ for(const c of caps){for(const w of c.w)if(w.t.toLowerCase()===f){w.t=to;n++}c.input.value=text(c)}
+ say(n+' replaced.');
+};
+
+async function setup(){
+ if(!audioCtx){audioCtx=new AudioContext();const src=audioCtx.createMediaElementSource(video);dest=audioCtx.createMediaStreamDestination();src.connect(audioCtx.destination);src.connect(dest)}
+ await audioCtx.resume();
+}
+$('play').onclick=async()=>{if(recording)return;await setup();video.paused?video.play():video.pause()};
+video.onplay=()=>$('play').textContent='Pause';
+video.onpause=()=>$('play').textContent='Play';
+
+function down(data,name,type){
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(data,{type}));a.download=name;a.click();
+}
+$('srt').onclick=()=>{
+ const t=s=>new Date(Math.round(s*1000)).toISOString().slice(11,23).replace('.',',');
+ down([caps.map((c,i)=>`${i+1}\n${t(c.s)} --> ${t(c.e)}\n${text(c)}\n`).join('\n')],'captions.srt','text/plain');
+};
+$('save').onclick=()=>down([JSON.stringify({app:'skycap',style,size:$('size').value,pos:$('pos').value,caps:caps.map(({s,e,w})=>({s,e,w}))})],'project.skycap.json','application/json');
+$('proj').onchange=async e=>{
+ try{
+  const p=JSON.parse(await e.target.files[0].text());
+  if(p.app!=='skycap'||!p.caps.every(c=>Array.isArray(c.w)))throw 0;
+  caps=p.caps;pick(S[p.style]?p.style:'normal');$('size').value=p.size;$('pos').value=p.pos;
+  if(file){show();say('Project opened.')}else{fromProject=true;say('Project opened. Now upload the same video.')}
+ }catch{say('This is not a SkyCap project file.')}
+ e.target.value='';
+};
+$('rec').onclick=async()=>{
+ if(!window.MediaRecorder||!cv.captureStream)return say('This browser cannot export video. Please try Chrome.');
+ await setup();video.pause();
+ if(video.currentTime){await new Promise(r=>{video.onseeked=r;video.currentTime=0});video.onseeked=null}
+ const type=['video/mp4;codecs=avc1.42E01E,mp4a.40.2','video/webm;codecs=vp8,opus','video/webm'].find(t=>MediaRecorder.isTypeSupported(t));
+ const mr=new MediaRecorder(new MediaStream([...cv.captureStream(30).getVideoTracks(),...dest.stream.getAudioTracks()]),{mimeType:type,videoBitsPerSecond:6e6}),parts=[];
+ mr.ondataavailable=e=>parts.push(e.data);
+ mr.onstop=()=>{recording=false;$('rec').disabled=false;lock(false);down(parts,'skycap.'+(type.includes('mp4')?'mp4':'webm'),type);say('Video exported. Check your Downloads.')};
+ recording=true;$('rec').disabled=true;lock(true);
+ say('Exporting. Keep the screen on and stay on this tab.');
+ video.onended=()=>{video.onended=null;mr.stop()};
+ mr.start();video.play();cv.scrollIntoView();
+};
+</script>
+</body>
+</html>
